@@ -1,16 +1,18 @@
 {
   "name": "dsh-pro-tools",
-  "version": "0.2.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "DeepSeek Harness desktop plugin bundle: a real Electron-main-process plugin for tray actions, plus a settings page whose switches drive it.",
+  "description": "DeepSeek Harness 增强工具：托盘菜单、对话过程自动展开、完整显示等工作区与桌面增强，一个功能一个开关。",
   "license": "MIT",
   "keywords": [
     "dsh",
     "deepseek-harness",
     "cordis",
     "plugin",
-    "tray"
+    "tray",
+    "auto-expand",
+    "full-display"
   ],
   "exports": {
     ".": "./index.js",

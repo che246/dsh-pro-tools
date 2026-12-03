@@ -17,7 +17,50 @@ DeepSeek Harness **桌面端插件包**：一个 Cordis bundle（设置页 + 开
                     桌面宿主：plugin.trayItems(state) → 合并进托盘右键菜单
 ```
 
-> 现在有两个功能：`restart-tray`（托盘「重启 DeepSeek Harness」，默认开）、`open-state-folder`（托盘打开数据目录，默认关，用来演示第二种桌面能力）。
+> 现在有四个功能：`restart-tray`（托盘「重启 DeepSeek Harness」，默认开）、`open-state-folder`（托盘打开数据目录，默认关）、`auto-expand`（对话过程运行中展开、回答完自动折叠，默认开）、`full-display`（完整显示思考与命令，默认关）。
+
+### `auto-expand`：运行中展开 / 结束折叠
+
+打开后，助手思考、执行命令、调用工具时过程内容自动展开；本轮回答结束（Turn 关闭）时自动折叠，只留最终回答。运行中点一下仍可临时收起或展开。
+
+实现分两层，都在 Host 半：
+
+* `lib/auto-expand.js` 给两个已安装的客户端 bundle 打精确锚点补丁——
+  `@deepseek-ai/dsh-client-ui-tool`（`ToolRow` / `BashRow` / `QuestionToolRow`）与
+  `@deepseek-ai/dsh-client-ui-chat`（`ReasoningRow` / `ChatGroupSeat`），把“是否展开”
+  从纯手动状态改成“进行中自动展开、落定后回到手动状态”。锚点命中数不符即判定版本不匹配，
+  一个文件都不写；写入前备份到 `~/.dsh/pro-tools/backups/auto-expand/`。
+* `lib/collapse-timing.js` 把 `ui-chat.collapseTiming` 切成 `completion`（回答结束即折叠），
+  原值记在 `~/.dsh/pro-tools/auto-expand.json`，关开关时还原；如果你自己改过这个值，关开关
+  不会覆盖你的选择。
+
+补丁落在 `node_modules` 里，**DSH 升级后需要重新触发一次**：开关关掉再打开即可（或重启一次
+Harness）。客户端 bundle 的改动由 `client-hmr` 的 500ms stat 轮询推给页面，通常 1 秒内生效，
+页面没反应就刷新一次窗口。
+
+### `full-display`：完整显示（迁移自 dsh-purge）
+
+原来在 dsh-purge 里叫「完整显示」，现在并入本插件，作为独立开关（默认关）。
+
+打开后，工作步骤切到「完全展开」：思考、命令运行、工具调用不再折叠成摘要，思考行与命令行还会
+自动点开正文。关掉恢复你原来的展示档位。
+
+同样分两半，缺一不可：
+
+* **Host 半** `lib/full-display.js`：把 `ui-chat.transcriptView` 切成 `verbose`。该档位让 Turn
+  不再折叠过程行、历史回合也直接平铺。原档位记在 `~/.dsh/pro-tools/full-display.json`，
+  关开关时还原；你自己改过档位就不会被覆盖，没记录则退回 `detailed`。
+* **Client 半** `client.js` 的 watcher：verbose 只保证「行不折叠」，单条思考行/命令行仍是收起的
+  披露行，需要点开。watcher 在**聊天跟随底部**时自动点开它们，翻历史时不动（避免布局跳动）；
+  点过的行记在 `WeakSet` 里，你手动收起后不会被反复弹开；单次最多点 24 行。
+
+只自动展开命令类工具行（`pwsh` / `bash` / `shell` / `terminal` / `run_code` / `exec` / `command`），
+读文件、搜索等保持原样，避免刷屏。
+
+**与 `auto-expand` 的关系**：两者写的是不同字段（`transcriptView` vs `collapseTiming`），
+可以同时开，互不覆盖。取向相反——`auto-expand` 是「运行中展开、结束折叠」，`full-display`
+是「永不折叠」；同时开启时以完整显示为准（verbose 的 `foldCompletedTurns: false` 生效）。
+
 
 ---
 
@@ -26,18 +69,11 @@ DeepSeek Harness **桌面端插件包**：一个 Cordis bundle（设置页 + 开
 ### 1. 装 bundle（设置页 + 开关状态）
 
 ```powershell
-# 一条命令：打包 → 写入 profile 的 dependencies + dsh.profile.bundles → pnpm install
-node scripts/install-to-profile.mjs
-
-# 或者手工：
-npm pack --pack-destination "$env:USERPROFILE\.dsh\local-plugins"
-# 然后在 profile package.json 里加依赖 file:...\dsh-pro-tools-<版本>.tgz，
-# 并把 "dsh-pro-tools" 加进 dsh.profile.bundles，最后在 profile 里 pnpm install
+# 让 agent 调插件管理器，或直接：
+#   plugin_manager  action=install_bundle  target="<绝对路径>\dsh-pro-tools"
 ```
 
-装好后插件页（设置 → 插件）会列出 **dsh-pro-tools**，profile 里多一行 `pro-tools`，`~/.dsh/pro-tools/state.json` 与 `desktop/plugin.cjs` 立刻被写入。
-
-> **不要用「目录依赖」安装**（`file:<仓库目录>` 或 `install_bundle target=<目录>`）：pnpm 会生成**相对**符号链接，而本机 profile 路径经过 junction（`C:\Users\...\.dsh` → `D:\Users\...\.dsh`），相对链接在别名路径下会断，loader 报 `cannot resolve profile bundle`。打包成 tarball 后包被物化进 profile，没有这个问题。
+安装后 profile 里多一行 `pro-tools`，设置页出现「增强工具」，`~/.dsh/pro-tools/state.json` 与 `desktop/plugin.cjs` 立刻被写入。
 
 ### 2. 装桌面宿主（一次性）
 
@@ -152,23 +188,6 @@ dsh-pro-tools/
 ---
 
 ## 五、故障排查
-
-### 插件页看不到 dsh-pro-tools
-
-插件页读的是 profile 的 `dependencies` 与 `dsh.profile.bundles`，不是 `cordis.patch.yml`。只靠一行手写 patch 能跑起来，但不会出现在清单里：
-
-```powershell
-# 检查清单里到底有没有
-#   plugin_manager action=list_bundles
-# 检查 profile manifest
-node -e "const j=require('C:/Users/Administrator/.dsh/profiles/desktop/package.json');console.log(j.dependencies, j.dsh.profile.bundles)"
-```
-
-缺条目就按上面「安装」重新走一遍 `scripts/install-to-profile.mjs`。
-
-### `cannot resolve profile bundle "<name>"`
-
-目录依赖 + profile 路径别名（junction）导致的相对符号链接断裂。改用 tarball 安装（见上），并把 `node_modules/<name>` 那个悬空链接删掉再装。
 
 ### `ERR_PNPM_TARBALL_INTEGRITY`：profile 装啥都失败
 

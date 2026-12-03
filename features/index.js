@@ -14,11 +14,13 @@
  * @module dsh-pro-tools/features
  */
 
+import * as autoExpand from './auto-expand.js';
+import * as fullDisplay from './full-display.js';
 import * as openStateFolder from './open-state-folder.js';
 import * as restartTray from './restart-tray.js';
 
 /** Every feature module this package ships, in declaration order. */
-const SOURCE = [restartTray, openStateFolder];
+const SOURCE = [restartTray, openStateFolder, autoExpand, fullDisplay];
 
 /**
  * @typedef {{ zh: string, en: string }} LocalizedText

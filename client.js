@@ -20,6 +20,8 @@ window.__ModuleLoader__.load({
     const FEATURES = [
       {"id":"restart-tray","order":10,"defaultEnabled":true,"title":{"zh":"托盘「重启 DeepSeek Harness」","en":"Tray restart item"},"description":{"zh":"在桌面托盘右键菜单中加入「重启 DeepSeek Harness」，不必先退出再手动打开。","en":"Adds a Restart DeepSeek Harness row to the desktop tray menu, so a restart does not need a quit plus a manual launch."}},
       {"id":"open-state-folder","order":20,"defaultEnabled":false,"title":{"zh":"托盘「打开 Pro Tools 数据目录」","en":"Tray shortcut to the data folder"},"description":{"zh":"在托盘菜单里加入一个入口，用文件管理器打开存放 pro-tools 状态文件与桌面插件的目录。","en":"Adds a tray row that opens the folder holding the Pro Tools state file and desktop plugin in the file manager."}},
+      {"id":"auto-expand","order":30,"defaultEnabled":true,"title":{"zh":"对话过程自动展开 / 结束折叠","en":"Auto-expand work details while running"},"description":{"zh":"助手思考、执行命令、调用工具时自动展开过程内容；本轮回答结束后自动折叠，只留最终回答。运行中仍可手动点开或收起。","en":"Expands reasoning, command output and tool details while the turn runs, then folds them once the answer finishes. Manual toggling still works while running."}},
+      {"id":"full-display","order":40,"defaultEnabled":false,"title":{"zh":"完整显示思考过程与命令运行","en":"Full display for thinking and command runs"},"description":{"zh":"把工作步骤切到「完全展开」：思考、命令运行和工具调用不再折叠成摘要，思考行与命令行自动展开详情。关闭后恢复原来的展示档位。与「运行中展开 / 结束折叠」同开时，以完整显示为准。","en":"Switches work details to Verbose: thinking, command runs and tool calls stay visible instead of folding into a summary, and thinking and command rows open their details automatically. Turning it off restores the previous mode. When Auto-expand is also on, Full display wins."}},
     ];
     // @catalog:end
 
@@ -80,15 +82,25 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Locate this bundle's descriptor among the redacted settings documents.
+     * Locate this bundle's descriptor in one `settings.describe()` answer.
+     *
+     * The wire value is `{ writable, hasDocument, namespaces }` — not the bare
+     * array a reader might assume, which is why the rows live under
+     * `namespaces`. A bare array is still accepted so an older or stubbed
+     * provider keeps working.
      *
      * The namespace is the profile entry id (`pro-tools`); an inserted row can
-     * also surface as `<parent>:pro-tools`, and a future Loader may project the
-     * schema under `anyOf`, so match on the id first and fall back to shape.
-     * @param {unknown} list - `settings.describe()` value.
+     * also surface as `<parent>:pro-tools`, so match on the id first and fall
+     * back to shape.
+     * @param {unknown} answer - `settings.describe()` value.
      */
-    function pickDescriptor(list) {
-      if (!Array.isArray(list)) return undefined;
+    function pickDescriptor(answer) {
+      const list = Array.isArray(answer)
+        ? answer
+        : answer !== null && typeof answer === 'object' && Array.isArray(answer.namespaces)
+          ? answer.namespaces
+          : undefined;
+      if (list === undefined) return undefined;
       const rows = list.filter((row) => row !== null && typeof row === 'object');
       const exact = rows.find((row) => row.ns === ENTRY_ID);
       if (exact !== undefined) return exact;
@@ -101,6 +113,144 @@ window.__ModuleLoader__.load({
         return features || (properties !== null && typeof properties === 'object' && 'features' in properties && 'tray' in properties);
       };
       return rows.find(shaped);
+    }
+
+    // ── 完整显示：思考行 / 命令行的自动展开 ──────────────────────────────
+    //
+    // Host 半把 ui-chat.transcriptView 切到 verbose，那只保证「过程行不折叠」；
+    // 单条的思考行、命令行仍是收起的披露行，正文要点开才看得到。这里在页面侧
+    // 把它们点开。
+    //
+    // 只在聊天跟随底部（正在看最新回合）时动手：翻历史时自动点开会造成布局跳动。
+    // 点过的行记在 WeakSet 里，用户手动收起后不会被反复弹开；新出现的行才会再点。
+
+    /** 只自动展开命令类工具行；读写文件、搜索等保持原样，避免刷屏。 */
+    const EXPANDABLE_TOOL = /^(pwsh|bash|shell|terminal|run_code|exec|command)/i;
+    /** 单次扫描最多点开的行数，防止一次性重排过多。 */
+    const EXPAND_BUDGET = 24;
+    /** 兜底轮询间隔：MutationObserver 漏掉的变化由它补。 */
+    const EXPAND_INTERVAL_MS = 1500;
+
+    /** 页面侧完整显示 watcher 的共享状态。 */
+    const fullDisplay = {
+      /** 当前是否处于 verbose（由 Host 的 describe 推出）。 */
+      active: false,
+      /** 正在运行的 watcher 句柄，未运行时为 null。 */
+      watcher: null,
+      /** 已点开过的披露行，避免与用户的手动收起打架。 */
+      opened: new WeakSet(),
+    };
+
+    /** 停掉 watcher 并清空记录。 */
+    function stopFullDisplayWatcher() {
+      if (fullDisplay.watcher === null) return;
+      try {
+        fullDisplay.watcher.stop();
+      } catch {
+        // 停不掉也不影响功能，下一轮 start 会新建。
+      }
+      fullDisplay.watcher = null;
+      fullDisplay.opened = new WeakSet();
+    }
+
+    /**
+     * 点开当前可见的思考行与命令行。
+     *
+     * 选择器对应已安装 bundle 的真实标记：
+     *   - `[data-chat-flow]` 由 ui-chat 的 flow 锚点输出；
+     *   - `[data-variant="think"]` 是思考行；
+     *   - `[data-tool]` 是工具行，靠属性值筛出命令类；
+     *   - `[data-disclosure-row][aria-expanded="false"]` 是 shell 前端的披露行本身。
+     */
+    function expandVisibleRows() {
+      if (!fullDisplay.active || typeof document === 'undefined') return;
+      // 翻历史时不动：没有跟随底部标记就跳过这一轮。
+      try {
+        if (document.querySelector('[data-chat-following-tail]') === null) return;
+      } catch {
+        return;
+      }
+      let roots;
+      try {
+        roots = document.querySelectorAll(
+          '[data-chat-flow] [data-variant="think"], [data-chat-flow] [data-tool]',
+        );
+      } catch {
+        return;
+      }
+      let budget = EXPAND_BUDGET;
+      for (const root of roots) {
+        if (budget <= 0) break;
+        if (root.hasAttribute('data-tool')) {
+          const toolName = root.getAttribute('data-tool') ?? '';
+          if (!EXPANDABLE_TOOL.test(toolName)) continue;
+        }
+        const row = root.querySelector('[data-disclosure-row][aria-expanded="false"]');
+        if (row === null || fullDisplay.opened.has(row)) continue;
+        fullDisplay.opened.add(row);
+        try {
+          row.click();
+        } catch {
+          // 点不动就跳过这一行，其余行继续。
+        }
+        budget -= 1;
+      }
+    }
+
+    /** 启动 watcher：MutationObserver 负责及时，定时器负责兜底。 */
+    function startFullDisplayWatcher() {
+      if (fullDisplay.watcher !== null || typeof document === 'undefined') return;
+      let queued = false;
+      const schedule = () => {
+        if (queued) return;
+        queued = true;
+        try {
+          window.requestAnimationFrame(() => {
+            queued = false;
+            expandVisibleRows();
+          });
+        } catch {
+          queued = false;
+          expandVisibleRows();
+        }
+      };
+      let observer = null;
+      try {
+        observer = new MutationObserver(schedule);
+        observer.observe(document.body, { childList: true, subtree: true });
+      } catch {
+        observer = null;
+      }
+      const timer = window.setInterval(schedule, EXPAND_INTERVAL_MS);
+      fullDisplay.watcher = {
+        stop() {
+          try {
+            if (observer !== null) observer.disconnect();
+          } catch {
+            // 已断开。
+          }
+          try {
+            window.clearInterval(timer);
+          } catch {
+            // 已清理。
+          }
+        },
+      };
+      schedule();
+    }
+
+    /**
+     * 按当前档位启停 watcher。
+     * @param {string} mode - 工作步骤档位。
+     */
+    function syncFullDisplay(mode) {
+      const active = mode === 'verbose';
+      if (active === fullDisplay.active && (active ? fullDisplay.watcher !== null : fullDisplay.watcher === null)) {
+        return;
+      }
+      fullDisplay.active = active;
+      if (active) startFullDisplayWatcher();
+      else stopFullDisplayWatcher();
     }
 
     /**
@@ -130,6 +280,27 @@ window.__ModuleLoader__.load({
         return { tray: value.tray !== false, features };
       };
 
+      /**
+       * 读 ui-chat 的工作步骤档位。
+       *
+       * 完整显示的自动点开只在 `verbose` 下有意义，而档位由 Host 半写入，
+       * 页面不直接改它——这里只读，用来启停 watcher。
+       * @param {unknown} answer - 同一次 describe 的返回值。
+       * @returns {string} 当前档位，读不到时为空串。
+       */
+      const readTranscriptView = (answer) => {
+        const list = Array.isArray(answer)
+          ? answer
+          : answer !== null && typeof answer === 'object' && Array.isArray(answer.namespaces)
+            ? answer.namespaces
+            : [];
+        const chat = list.find((row) => row !== null && typeof row === 'object' && row.ns === 'ui-chat');
+        const value = chat?.value;
+        return value !== null && typeof value === 'object' && typeof value.transcriptView === 'string'
+          ? value.transcriptView
+          : '';
+      };
+
       /** Re-read the namespace; also refreshes the revision the next write must carry. */
       async function load() {
         let response;
@@ -143,6 +314,9 @@ window.__ModuleLoader__.load({
           publish({ status: 'unavailable', error: '' });
           return;
         }
+        // 档位与开关同源：一次 describe 既拿开关状态，也拿 ui-chat 的档位。
+        // 页面自己不开 watcher 就得等下一次轮询，所以这里顺手同步。
+        syncFullDisplay(readTranscriptView(response.value));
         const descriptor = pickDescriptor(response.value);
         if (descriptor === undefined) {
           publish({ status: 'unavailableEntry', error: '' });
@@ -203,19 +377,56 @@ window.__ModuleLoader__.load({
      * Active dictionary language, kept in sync with the locale service.
      * @param {any} ctx - the browser plugin context.
      */
+    /**
+     * Active locale id from a `LocaleSnapshot`.
+     *
+     * The snapshot publishes `{ active, locales, revision }` — the active id is
+     * `active`, not `id`. Reading the wrong field silently falls back to English
+     * and the whole page renders in English under a Chinese UI. Both spellings
+     * are accepted so a future shape change degrades to English rather than
+     * throwing.
+     * @param {unknown} state - locale snapshot, or anything else.
+     * @returns {string} the active locale id, or 'en'.
+     */
+    function activeLocaleId(state) {
+      if (state === null || typeof state !== 'object') return 'en';
+      for (const key of ['active', 'id', 'locale']) {
+        const value = state[key];
+        if (typeof value === 'string' && value.length > 0) return value;
+      }
+      return 'en';
+    }
+
+    /**
+     * Collapse a locale id onto one of the two dictionaries this page ships.
+     * @param {string} id - active locale id such as `zh-CN`.
+     * @returns {'zh' | 'en'}
+     */
+    function languageOf(id) {
+      return id.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    }
+
+    /**
+     * Active dictionary language, kept in sync with the locale service.
+     * @param {any} ctx - the browser plugin context.
+     */
     function useLanguage(ctx) {
       const read = () => {
-        let id = 'en';
         try {
-          const state = typeof ctx.locale.getSnapshot === 'function' ? ctx.locale.getSnapshot() : ctx.locale.getLocale();
-          if (state !== null && typeof state === 'object' && typeof state.id === 'string') id = state.id;
+          const state = typeof ctx.locale.getSnapshot === 'function'
+            ? ctx.locale.getSnapshot()
+            : ctx.locale.getLocale();
+          return languageOf(activeLocaleId(state));
         } catch {
-          id = 'en';
+          return 'en';
         }
-        return id.toLowerCase().startsWith('zh') ? 'zh' : 'en';
       };
       const [language, setLanguage] = React.useState(read);
-      React.useEffect(() => ctx.locale.subscribe(() => setLanguage(read())), []);
+      React.useEffect(() => {
+        setLanguage(read());
+        const unsubscribe = ctx.locale.subscribe(() => setLanguage(read()));
+        return typeof unsubscribe === 'function' ? unsubscribe : undefined;
+      }, []);
       return language;
     }
 
@@ -391,6 +602,26 @@ window.__ModuleLoader__.load({
       const controller = createController(ctx);
       controller.load();
       ctx.effect(() => () => controller.dispose?.(), 'pro-tools: controller');
+
+      // 完整显示的 watcher 与设置页是否打开无关：档位是 Host 写的，页面只是执行端。
+      // 订阅 settings 变更，让开关一翻就能启停 watcher，不必等用户打开本页。
+      ctx.effect(() => {
+        let dispose = () => {};
+        try {
+          const off = ctx.remote.$on('settings/document-updated', () => { void controller.load(); });
+          if (typeof off === 'function') dispose = off;
+        } catch {
+          // 没有 $on（旧装配）时退化为只在页面打开时同步，功能仍可用。
+        }
+        return () => {
+          try {
+            dispose();
+          } catch {
+            // 已注销。
+          }
+          stopFullDisplayWatcher();
+        };
+      }, 'pro-tools: full display watcher');
 
       ctx.slots.inject('settings.section', () => ctx.slots.register({
         name: 'settings.section',
