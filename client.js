@@ -117,15 +117,18 @@ window.__ModuleLoader__.load({
 
     // ── 自动展开：只展开最新的两个过程行 ─────────────────────────────────
     //
-    // 目标：思考过程和命令运行各自最新的一行保持展开，更早的收起来。
+    // 目标：思考过程和工具调用各自最新的两行保持展开，更早的收起来。
     // 不做「全部展开」——那会把整段对话刷成一片，翻起来比收起更累。
     //
     // 靠 DOM 标记定位，不碰组件源码：
-    //   - 思考行 `[data-variant="think"]`，`data-state` 为 `running` / `ok`；
-    //   - 命令行 `[data-variant="bash"]`，同样带 `data-state`。
-    // 两者都在 `[data-chat-flow]` 容器里，披露行本身是
-    // `[data-disclosure-row][aria-expanded]`。
+    //   - 思考行 `[data-variant="think"]`（ReasoningRow）；
+    //   - 工具行 `[data-tool]`（ToolRow），`data-variant` 是 read / edit /
+    //     commands / web / agents / plan … 等分类，命令行只是其中的 commands。
+    // 注意 `data-variant="bash"` 只有 `bash` 工具这一种，`cua_run_code`、`pwsh`
+    // 之类都不带它——按 variant 筛会漏掉绝大多数工具行，所以工具行一律按
+    // `[data-tool]` 匹配。
     //
+    // 披露行本身是 `[data-disclosure-row][aria-expanded]`。
     // 只在聊天跟随底部时动手：翻历史时自动开合会造成布局跳动。
 
     /** 最新两个的「两个」。 */
@@ -133,12 +136,20 @@ window.__ModuleLoader__.load({
     /** 兜底轮询间隔：MutationObserver 漏掉的变化由它补。 */
     const EXPAND_INTERVAL_MS = 1200;
 
+    /** 过程行选择器：思考行 + 所有工具行。 */
+    const PROCESS_ROW_SELECTOR = [
+      '[data-chat-flow] [data-variant="think"]',
+      '[data-chat-flow] [data-tool]',
+    ].join(', ');
+
     /** 自动展开 watcher 的共享状态。 */
     const autoExpand = {
       /** 当前开关是否打开。 */
       active: false,
       /** 正在运行的 watcher 句柄，未运行时为 null。 */
       watcher: null,
+      /** 正在点开/收起中：点击会触发 MutationObserver，重入会让两轮互相推翻。 */
+      busy: false,
     };
 
     /**
@@ -153,13 +164,78 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 找到一行所属的回合编号。
+     *
+     * 会话里会渲染整段历史（实测 134 个过程行），「最新两个」必须限定在当前回合，
+     * 否则算出来的最新两个落在很久以前的轮次里，眼前这几行永远轮不到展开。
+     *
+     * `data-chat-turn` 由 ChatView 的 flowItem / ChatGroupSeat 输出，值是回合序号
+     * （数字字符串），过程行本身不带它，要沿祖先链向上找。
+     * @param {Element} node - 过程行。
+     * @returns {string | null} 回合编号，找不到时为 null。
+     */
+    function turnOf(node) {
+      let current = node;
+      for (let depth = 0; current !== null && current !== undefined && depth < 12; depth += 1) {
+        const value = current.getAttribute?.('data-chat-turn');
+        if (typeof value === 'string' && value.length > 0) return value;
+        current = current.parentElement;
+      }
+      return null;
+    }
+
+    /**
+     * 一行是否真正可见。
+     *
+     * 折叠起来的过程行仍留在 DOM 里（`data-turn-process-hidden`、`hidden`、
+     * `display:none`），它们会排在顺序末尾并抢走「最新两个」的名额，
+     * 结果真正看得见的那几行永远轮不到展开。
+     * @param {Element} node - 过程行。
+     * @returns {boolean}
+     */
+    function isVisible(node) {
+      let current = node;
+      for (let depth = 0; current !== null && current !== undefined && depth < 12; depth += 1) {
+        if (current.hasAttribute?.('hidden') === true) return false;
+        if (current.hasAttribute?.('data-turn-process-hidden') === true) return false;
+        if (current.getAttribute?.('aria-hidden') === 'true') return false;
+        current = current.parentElement;
+      }
+      try {
+        return node.getClientRects().length > 0;
+      } catch {
+        return true;
+      }
+    }
+
+    /**
+     * 一行在页面上的纵向位置，用于按视觉顺序排序。
+     *
+     * DOM 顺序不等于视觉顺序：分组容器（ChatGroupSeat）会把成员搬到别处，
+     * 实测 DOM 末尾是 `write`/`pwsh`，而画面上最下面的是「思考」和「操作电脑」。
+     * 按 top 排序才和用户看到的「最新」一致。
+     * @param {Element} node - 过程行。
+     * @returns {number} 纵向坐标；量不到时给 Infinity 排到最后。
+     */
+    function visualTop(node) {
+      try {
+        const rect = node.getBoundingClientRect();
+        return Number.isFinite(rect?.top) ? rect.top : Number.POSITIVE_INFINITY;
+      } catch {
+        return Number.POSITIVE_INFINITY;
+      }
+    }
+
+    /**
      * 让最新两行展开、其余收起。
      *
      * 只处理「已结束」的行：正在运行的那一行必须保持展开，否则用户看不到实时输出。
+     * 正在处理中不再重入：点击会触发 MutationObserver，重入会让两轮互相推翻。
      * @returns {void}
      */
     function syncNewestRows() {
       if (!autoExpand.active || typeof document === 'undefined') return;
+      if (autoExpand.busy) return;
       try {
         if (document.querySelector('[data-chat-following-tail]') === null) return;
       } catch {
@@ -167,30 +243,45 @@ window.__ModuleLoader__.load({
       }
       let nodes;
       try {
-        nodes = document.querySelectorAll(
-          '[data-chat-flow] [data-variant="think"], [data-chat-flow] [data-variant="bash"]',
-        );
+        nodes = document.querySelectorAll(PROCESS_ROW_SELECTOR);
       } catch {
         return;
       }
       if (nodes.length === 0) return;
-      const all = [...nodes];
+      // 隐藏的行不参与：它们排在末尾会抢走名额。
+      const all = [...nodes].filter(isVisible);
+      if (all.length === 0) return;
+      // 按视觉位置排序，而不是 DOM 顺序——分组容器会让两者不一致。
+      const ordered = [...all].sort((a, b) => visualTop(a) - visualTop(b));
+      // 只在最新回合里挑：历史回合的行一律收起，避免上百行一起参与排序。
+      const turnIds = ordered.map((node) => turnOf(node));
+      const latestTurn = turnIds[turnIds.length - 1];
+      const scope = latestTurn === null
+        ? ordered
+        : ordered.filter((_node, index) => turnIds[index] === latestTurn);
       // 正在运行的行无条件保持展开。
-      const running = all.filter((node) => node.getAttribute('data-state') === 'running');
+      const running = scope.filter((node) => node.getAttribute('data-state') === 'running');
       // 其余按出现顺序取最后 KEEP_NEWEST 个。
-      const settled = all.filter((node) => node.getAttribute('data-state') !== 'running');
+      const settled = scope.filter((node) => node.getAttribute('data-state') !== 'running');
       const newest = settled.slice(-KEEP_NEWEST);
       const keep = new Set([...running, ...newest]);
-      for (const node of all) {
-        const found = disclosureOf(node);
-        if (found === undefined) continue;
-        const want = keep.has(node);
-        if (want === found.open) continue;
-        try {
-          found.row.click();
-        } catch {
-          // 点不动就跳过，下一轮再试。
+      // 范围外的行（历史回合）一律收起。
+      // busy 只挡「点击引发的重入」，所以整轮循环期间保持置位，循环结束后释放。
+      autoExpand.busy = true;
+      try {
+        for (const node of all) {
+          const found = disclosureOf(node);
+          if (found === undefined) continue;
+          const want = keep.has(node);
+          if (want === found.open) continue;
+          try {
+            found.row.click();
+          } catch {
+            // 点不动就跳过，下一轮再试。
+          }
         }
+      } finally {
+        autoExpand.busy = false;
       }
     }
 

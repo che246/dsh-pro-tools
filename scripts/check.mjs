@@ -209,17 +209,49 @@ check('auto-expand keeps only the newest two process rows open', () => {
   const end = source.indexOf('    /**\n     * Read/write state for the page');
   assert(start >= 0 && end > start, 'client.js no longer declares the auto-expand watcher');
 
+  /** 回合容器：只承载 data-chat-turn，供 turnOf() 沿祖先链向上查找。 */
+  class FakeTurn {
+    constructor(turn) {
+      this.attrs = { 'data-chat-turn': String(turn) };
+      this.parentElement = null;
+    }
+    hasAttribute(name) { return Object.hasOwn(this.attrs, name); }
+    getAttribute(name) { return this.attrs[name] ?? null; }
+  }
+
+  /**
+   * 同一回合必须共享同一个实例——真实 DOM 里它们是同一个祖先元素，
+   * 过程行本身不带 data-chat-turn，要向上找。
+   */
+  const turns = new Map();
+  const turnFor = (id) => {
+    if (!turns.has(id)) turns.set(id, new FakeTurn(id));
+    return turns.get(id);
+  };
+
   class FakeRow {
-    constructor(variant, state) {
-      this.attrs = { 'data-variant': variant, 'data-state': state };
+    /** @param {{ variant?: string, tool?: string, state: string, turn?: string, hidden?: boolean, top?: number }} spec */
+    constructor(spec) {
+      this.attrs = { 'data-state': spec.state };
+      if (spec.variant !== undefined) this.attrs['data-variant'] = spec.variant;
+      if (spec.tool !== undefined) this.attrs['data-tool'] = spec.tool;
+      if (spec.hidden === true) this.attrs.hidden = '';
       this.open = false;
       this.clicks = 0;
+      this.hidden = spec.hidden === true;
+      this.top = spec.top ?? 0;
+      this.parentElement = spec.turn === undefined ? null : turnFor(spec.turn);
     }
     getAttribute(name) {
       if (name === 'aria-expanded') return this.open ? 'true' : 'false';
       return this.attrs[name] ?? null;
     }
+    hasAttribute(name) { return Object.hasOwn(this.attrs, name); }
     querySelector(selector) { return selector === '[data-disclosure-row]' ? this : null; }
+    /** 模拟可见性：隐藏的行返回空列表。 */
+    getClientRects() { return this.hidden ? [] : [{}]; }
+    /** 模拟纵向位置：按 top 排序要用到。 */
+    getBoundingClientRect() { return { top: this.top, bottom: this.top + 20 }; }
     click() { this.clicks += 1; this.open = !this.open; }
   }
   const doc = {
@@ -229,7 +261,20 @@ check('auto-expand keeps only the newest two process rows open', () => {
       if (selector === '[data-chat-following-tail]') return doc.following ? {} : null;
       return null;
     },
-    querySelectorAll(selector) { return selector.includes('data-chat-flow') ? doc.rows : []; },
+    /**
+     * 按真实选择器语义过滤，而不是「只要提到 data-chat-flow 就全给」。
+     * 这样选择器写窄（例如只认 data-variant="bash"）时测试才会失败。
+     */
+    querySelectorAll(selector) {
+      if (!selector.includes('data-chat-flow')) return [];
+      return doc.rows.filter((row) => {
+        const wantsThink = selector.includes('[data-variant="think"]');
+        const wantsTool = selector.includes('[data-tool]');
+        const isThink = row.attrs['data-variant'] === 'think';
+        const isTool = row.attrs['data-tool'] !== undefined;
+        return (wantsThink && isThink) || (wantsTool && isTool);
+      });
+    },
     body: {},
   };
   const fakeWindow = {
@@ -240,41 +285,121 @@ check('auto-expand keeps only the newest two process rows open', () => {
   const api = new Function('document', 'window', 'MutationObserver',
     `${source.slice(start, end)}\nreturn { syncNewestRows, syncAutoExpand };`)(doc, fakeWindow, class { observe() {} disconnect() {} });
 
-  const openVariants = () => doc.rows.filter((row) => row.open).map((row) => row.attrs['data-variant']);
+  const openRows = () => doc.rows.filter((row) => row.open);
+  const describeRow = (row) => row.attrs['data-tool'] ?? row.attrs['data-variant'];
 
-  // 五个已结束的思考行 + 两个已结束的命令行：只留最后两个（都是命令）。
+  // 五个已结束的思考行 + 两个已结束的工具行：只留最后两个（都是工具行）。
   doc.rows = [
-    new FakeRow('think', 'ok'), new FakeRow('think', 'ok'), new FakeRow('think', 'ok'),
-    new FakeRow('think', 'ok'), new FakeRow('think', 'ok'),
-    new FakeRow('bash', 'ok'), new FakeRow('bash', 'ok'),
+    new FakeRow({ variant: 'think', state: 'ok', turn: 't1' }),
+    new FakeRow({ variant: 'think', state: 'ok', turn: 't1' }),
+    new FakeRow({ variant: 'think', state: 'ok', turn: 't1' }),
+    new FakeRow({ variant: 'think', state: 'ok', turn: 't1' }),
+    new FakeRow({ variant: 'think', state: 'ok', turn: 't1' }),
+    // 关键：工具行的 variant 是 commands，不是 bash。只认 bash 的选择器会漏掉它们。
+    new FakeRow({ variant: 'commands', tool: 'pwsh', state: 'ok', turn: 't1' }),
+    new FakeRow({ variant: 'commands', tool: 'cua_run_code', state: 'ok', turn: 't1' }),
   ];
   api.syncAutoExpand(true);
   api.syncNewestRows();
-  assert(doc.rows.filter((row) => row.open).length === 2, `expected 2 open rows, got ${String(doc.rows.filter((row) => row.open).length)}`);
-  assert(openVariants().every((variant) => variant === 'bash'), 'the newest rows were not the ones kept');
+  assert(openRows().length === 2, `expected 2 open rows, got ${String(openRows().length)}`);
+  assert(
+    openRows().every((row) => row.attrs['data-tool'] !== undefined),
+    `the newest rows were not the ones kept (open: ${openRows().map(describeRow).join(', ')})`,
+  );
+
+  // 工具行即使 variant 不是 bash 也必须被认出来（cua_run_code 就是这种情况）。
+  doc.rows = [
+    new FakeRow({ variant: 'commands', tool: 'cua_run_code', state: 'ok', turn: 't1' }),
+    new FakeRow({ variant: 'commands', tool: 'cua_run_code', state: 'ok', turn: 't1' }),
+    new FakeRow({ variant: 'commands', tool: 'cua_run_code', state: 'ok', turn: 't1' }),
+  ];
+  for (const row of doc.rows) row.open = false;
+  api.syncNewestRows();
+  assert(openRows().length === 2, `non-bash tool rows were not matched (open: ${String(openRows().length)})`);
+
+  // 历史回合不参与排序：旧回合的行全部收起，只有最新回合留两个。
+  // 回归：不按回合分组时，「最新两个」会落到 134 行历史里的某处，眼前这几行永远不展开。
+  doc.rows = [
+    new FakeRow({ variant: 'think', state: 'ok', turn: 'old1' }),
+    new FakeRow({ variant: 'think', state: 'ok', turn: 'old1' }),
+    new FakeRow({ variant: 'think', state: 'ok', turn: 'old2' }),
+    new FakeRow({ variant: 'think', state: 'ok', turn: 'old2' }),
+    new FakeRow({ variant: 'think', state: 'ok', turn: 'new' }),
+    new FakeRow({ variant: 'commands', tool: 'pwsh', state: 'ok', turn: 'new' }),
+    new FakeRow({ variant: 'commands', tool: 'cua_run_code', state: 'ok', turn: 'new' }),
+  ];
+  for (const row of doc.rows) row.open = false;
+  api.syncNewestRows();
+  assert(openRows().length === 2, `expected 2 open rows in the newest turn, got ${String(openRows().length)}`);
+  assert(
+    openRows().every((row) => row.parentElement?.attrs['data-chat-turn'] === 'new'),
+    'rows from a historical turn were left open',
+  );
+
+  // 隐藏的行不参与排序：它们排在末尾会抢走「最新两个」的名额。
+  // 回归：不过滤隐藏行时，选中的是两个看不见的行，眼前这几行永远不展开。
+  doc.rows = [
+    new FakeRow({ variant: 'think', state: 'ok', turn: 'new' }),
+    new FakeRow({ variant: 'commands', tool: 'pwsh', state: 'ok', turn: 'new' }),
+    new FakeRow({ variant: 'commands', tool: 'write', state: 'ok', turn: 'new', hidden: true }),
+    new FakeRow({ variant: 'commands', tool: 'read', state: 'ok', turn: 'new', hidden: true }),
+  ];
+  api.syncNewestRows();
+  assert(openRows().length === 2, `expected 2 open visible rows, got ${String(openRows().length)}`);
+  assert(
+    openRows().every((row) => row.hidden !== true),
+    'a hidden row was opened',
+  );
+
+  // 按视觉位置排序，而不是 DOM 顺序：分组容器会让两者不一致。
+  // 回归：实测 DOM 末尾是 write/pwsh，而画面上最下面的是 think/操作电脑，
+  // 按 DOM 顺序取「最新两个」会选到看不见的位置。
+  doc.rows = [
+    // DOM 顺序：think 在前，write/pwsh 在后……
+    new FakeRow({ variant: 'think', state: 'ok', turn: 'new', top: 900 }),
+    new FakeRow({ variant: 'commands', tool: 'cua_run_code', state: 'ok', turn: 'new', top: 960 }),
+    new FakeRow({ variant: 'commands', tool: 'write', state: 'ok', turn: 'new', top: 100 }),
+    new FakeRow({ variant: 'commands', tool: 'pwsh', state: 'ok', turn: 'new', top: 200 }),
+  ];
+  api.syncNewestRows();
+  const keptLabels = openRows().map((row) => row.attrs['data-tool'] ?? row.attrs['data-variant']).sort();
+  assert(
+    JSON.stringify(keptLabels) === JSON.stringify(['cua_run_code', 'think']),
+    `visual order was ignored (kept: ${keptLabels.join(', ')})`,
+  );
 
   // 正在运行的行必须保持展开，不能被「最新两个」的规则收起来。
   // 3 条已结束 + 1 条运行中 = 运行中的那条 + 最新的两条已结束，共 3 个。
   doc.rows = [
-    new FakeRow('think', 'ok'), new FakeRow('think', 'ok'), new FakeRow('think', 'ok'),
-    new FakeRow('bash', 'running'),
+    new FakeRow({ variant: 'think', state: 'ok' }),
+    new FakeRow({ variant: 'think', state: 'ok' }),
+    new FakeRow({ variant: 'think', state: 'ok' }),
+    new FakeRow({ variant: 'commands', tool: 'pwsh', state: 'running' }),
   ];
   api.syncNewestRows();
   const runningRow = doc.rows[3];
   assert(runningRow.open === true, 'the running row was collapsed');
-  assert(doc.rows.filter((row) => row.open).length === 3,
-    `expected the running row plus the newest two, got ${String(doc.rows.filter((row) => row.open).length)}`);
+  assert(openRows().length === 3,
+    `expected the running row plus the newest two, got ${String(openRows().length)}`);
 
   // 翻历史时一行都不动。
   doc.following = false;
-  doc.rows = [new FakeRow('think', 'ok'), new FakeRow('think', 'ok'), new FakeRow('think', 'ok')];
+  doc.rows = [
+    new FakeRow({ variant: 'think', state: 'ok' }),
+    new FakeRow({ variant: 'think', state: 'ok' }),
+    new FakeRow({ variant: 'think', state: 'ok' }),
+  ];
   api.syncNewestRows();
   assert(doc.rows.every((row) => row.clicks === 0), 'rows were toggled while scrolling history');
 
   // 关掉开关后不再动手。
   doc.following = true;
   api.syncAutoExpand(false);
-  doc.rows = [new FakeRow('think', 'ok'), new FakeRow('think', 'ok'), new FakeRow('think', 'ok')];
+  doc.rows = [
+    new FakeRow({ variant: 'think', state: 'ok' }),
+    new FakeRow({ variant: 'think', state: 'ok' }),
+    new FakeRow({ variant: 'think', state: 'ok' }),
+  ];
   api.syncNewestRows();
   assert(doc.rows.every((row) => row.clicks === 0), 'rows were toggled while the switch was off');
 });

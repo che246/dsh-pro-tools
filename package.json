@@ -1,6 +1,6 @@
 {
   "name": "dsh-pro-tools",
-  "version": "0.5.0",
+  "version": "0.5.4",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness 增强工具：托盘菜单、过程行只展开最新两个、完整显示等工作区与桌面增强，一个功能一个开关。",
