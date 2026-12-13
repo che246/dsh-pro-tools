@@ -1,21 +1,23 @@
 /**
- * 功能开关：对话过程「运行中展开、回答完自动折叠」。
+ * 功能开关：只展开最新的两个过程行。
  *
- * 行为在 Host 半（`lib/auto-expand.js`）实现：开关打开时给两个已安装的客户端
- * bundle 打精确补丁，关掉时还原。这里只提供设置页要展示的元数据。
+ * 行为在页面侧（`client.js` 的 auto-expand watcher）实现：读 `data-variant` 与
+ * `data-state` 这两个 DOM 标记，让思考行和命令行里最新的两个保持展开、更早的
+ * 收起来；正在运行的那一行始终展开。关掉开关即停止。这里只提供设置页要展示的
+ * 元数据。
  */
 
-/** 展开/折叠策略。 */
+/** 展开策略。 */
 export const meta = {
   id: 'auto-expand',
   order: 30,
   defaultEnabled: true,
   title: {
-    zh: '对话过程自动展开 / 结束折叠',
-    en: 'Auto-expand work details while running',
+    zh: '只展开最新的两个过程行',
+    en: 'Keep the newest two process rows open',
   },
   description: {
-    zh: '助手思考、执行命令、调用工具时自动展开过程内容；本轮回答结束后自动折叠，只留最终回答。运行中仍可手动点开或收起。',
-    en: 'Expands reasoning, command output and tool details while the turn runs, then folds them once the answer finishes. Manual toggling still works while running.',
+    zh: '思考过程和命令运行里，只有最新的两个保持展开，更早的自动收起；正在运行的那一行始终展开，方便看实时输出。翻历史时不改动，不会造成布局跳动。',
+    en: 'Keeps only the newest two reasoning and command rows open and folds the rest. The row that is currently running always stays open so live output is visible. Scrolling history leaves every row alone.',
   },
 };

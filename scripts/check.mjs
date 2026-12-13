@@ -14,7 +14,6 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FEATURE_IDS, FEATURES, resolveFeatureStates } from '../features/index.js';
 import { Config } from '../index.js';
-import { applyAutoExpand, autoExpandStatus, resolvePackagesDir, revertAutoExpand } from '../lib/auto-expand.js';
 import { foldOnCompletion, restoreCollapseTiming } from '../lib/collapse-timing.js';
 import { disableFullDisplay, enableFullDisplay, readTranscriptView } from '../lib/full-display.js';
 import { resolveDshHome, resolveStatePath } from '../lib/paths.js';
@@ -203,83 +202,81 @@ check('paths follow DSH_HOME', () => {
   assert(resolveDshHome({}).length > 0, 'default home did not resolve');
 });
 
-check('the installation directory resolves without cwd or execPath help', () => {
-  // 回归：宿主进程里 cwd 是用户数据目录、execPath 是 DeepSeek-Harness.exe，
-  // 两者都解析不到 @deepseek-ai/dsh。升级到 0.3.0-rc.1 后补丁因此静默失效。
-  const resolved = resolvePackagesDir({});
-  if (resolved === undefined) {
-    // 不在真实安装环境下跑自检时跳过，但结果必须是 undefined 而不是错的路径。
-    console.log('     (skipped: @deepseek-ai/dsh is not resolvable here)');
-    return;
-  }
-  assert(resolved.endsWith(join('node_modules', '@deepseek-ai')), `unexpected scope dir ${resolved}`);
-  // 解析出的目录必须真的含有这些包，否则补丁会写进不存在的路径。
-  assert(existsSync(join(resolved, 'dsh-client-ui-tool', 'lib', 'client.js')), 'ui-tool bundle is missing there');
-  assert(existsSync(join(resolved, 'dsh-client-ui-chat', 'lib', 'client.js')), 'ui-chat bundle is missing there');
-});
+check('auto-expand keeps only the newest two process rows open', () => {
+  // 行为在页面侧：读 DOM 标记、只留最新两个。这里用假 DOM 求值那一段纯逻辑。
+  const source = readFileSync(join(root, 'client.js'), 'utf8');
+  const start = source.indexOf('// ── 自动展开：只展开最新的两个过程行');
+  const end = source.indexOf('    /**\n     * Read/write state for the page');
+  assert(start >= 0 && end > start, 'client.js no longer declares the auto-expand watcher');
 
-check('auto-expand patches a synthetic bundle pair and reverts it', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pro-tools-auto-expand-'));
-  const packagesDir = join(dir, 'node_modules', '@deepseek-ai');
-  const backupDir = join(dir, 'backups');
-  const toolDir = join(packagesDir, 'dsh-client-ui-tool', 'lib');
-  const chatDir = join(packagesDir, 'dsh-client-ui-chat', 'lib');
-  mkdirSync(toolDir, { recursive: true });
-  mkdirSync(chatDir, { recursive: true });
-  const toolText = [
-    // ToolRow 必须原样保留：它是所有工具行的通用渲染器，改它会让每个工具都自动展开。
-    'function ToolRow(){const{expanded,toggle:toggleExpand}=useDisclosure();}',
-    // BashRow 靠 stateStatus 前缀定位（与 ToolRow 共用同一行锚点）。
-    'function BashRow(){const status=stateStatus(state,t);const{expanded,toggle:toggleExpand}=useDisclosure();}',
-    'function QuestionToolRow(){const{expanded,toggle}=useDisclosure();}',
-  ].join('\n');
-  const chatText = [
-    'function ReasoningRow(){const{expanded,toggle}=useDisclosure();}',
-    'function ChatGroupSeat(){const{expanded:open,setExpanded:setOpen}=useDisclosure();}',
-  ].join('\n');
-  writeFileSync(join(toolDir, 'client.js'), toolText, 'utf8');
-  writeFileSync(join(chatDir, 'client.js'), chatText, 'utf8');
-  try {
-    const before = autoExpandStatus({ packagesDir });
-    assert(before.state === 'original', `expected original, got ${before.state}`);
-    const applied = applyAutoExpand({ packagesDir, backupDir });
-    assert(applied.ok === true, `apply failed: ${applied.message}`);
-    assert(applied.changed.length === 2, `expected 2 bundles patched, got ${String(applied.changed.length)}`);
-    assert(autoExpandStatus({ packagesDir }).state === 'patched', 'status did not report patched');
-    // 只有 BashRow 被改；ToolRow 与 QuestionToolRow 必须逐字保留。
-    const patchedTool = readFileSync(join(toolDir, 'client.js'), 'utf8');
-    assert(patchedTool.includes('function ToolRow(){const{expanded,toggle:toggleExpand}=useDisclosure();}'),
-      'ToolRow was patched — every tool row would auto-expand');
-    assert(patchedTool.includes('function QuestionToolRow(){const{expanded,toggle}=useDisclosure();}'),
-      'QuestionToolRow was patched');
-    assert(patchedTool.includes('const status=stateStatus(state,t);const{expanded:__mE'),
-      'BashRow was not patched');
-    const again = applyAutoExpand({ packagesDir, backupDir });
-    assert(again.ok === true && again.changed.length === 0, 'apply is not idempotent');
-    const reverted = revertAutoExpand({ packagesDir, backupDir });
-    assert(reverted.ok === true, `revert failed: ${reverted.message}`);
-    assert(readFileSync(join(toolDir, 'client.js'), 'utf8') === toolText, 'tool bundle did not round-trip');
-    assert(readFileSync(join(chatDir, 'client.js'), 'utf8') === chatText, 'chat bundle did not round-trip');
-    assert(autoExpandStatus({ packagesDir }).state === 'original', 'status did not report original after revert');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+  class FakeRow {
+    constructor(variant, state) {
+      this.attrs = { 'data-variant': variant, 'data-state': state };
+      this.open = false;
+      this.clicks = 0;
+    }
+    getAttribute(name) {
+      if (name === 'aria-expanded') return this.open ? 'true' : 'false';
+      return this.attrs[name] ?? null;
+    }
+    querySelector(selector) { return selector === '[data-disclosure-row]' ? this : null; }
+    click() { this.clicks += 1; this.open = !this.open; }
   }
-});
+  const doc = {
+    following: true,
+    rows: [],
+    querySelector(selector) {
+      if (selector === '[data-chat-following-tail]') return doc.following ? {} : null;
+      return null;
+    },
+    querySelectorAll(selector) { return selector.includes('data-chat-flow') ? doc.rows : []; },
+    body: {},
+  };
+  const fakeWindow = {
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setInterval: () => 1,
+    clearInterval: () => {},
+  };
+  const api = new Function('document', 'window', 'MutationObserver',
+    `${source.slice(start, end)}\nreturn { syncNewestRows, syncAutoExpand };`)(doc, fakeWindow, class { observe() {} disconnect() {} });
 
-check('auto-expand refuses a bundle whose anchors do not match', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pro-tools-auto-expand-miss-'));
-  const packagesDir = join(dir, 'node_modules', '@deepseek-ai');
-  const toolDir = join(packagesDir, 'dsh-client-ui-tool', 'lib');
-  mkdirSync(toolDir, { recursive: true });
-  const text = 'function ToolRow(){const{expanded,toggle}=useDisclosure();}';
-  writeFileSync(join(toolDir, 'client.js'), text, 'utf8');
-  try {
-    const result = applyAutoExpand({ packagesDir, backupDir: join(dir, 'backups') });
-    assert(result.ok === false, 'a mismatched bundle was patched anyway');
-    assert(readFileSync(join(toolDir, 'client.js'), 'utf8') === text, 'a mismatched bundle was rewritten');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const openVariants = () => doc.rows.filter((row) => row.open).map((row) => row.attrs['data-variant']);
+
+  // 五个已结束的思考行 + 两个已结束的命令行：只留最后两个（都是命令）。
+  doc.rows = [
+    new FakeRow('think', 'ok'), new FakeRow('think', 'ok'), new FakeRow('think', 'ok'),
+    new FakeRow('think', 'ok'), new FakeRow('think', 'ok'),
+    new FakeRow('bash', 'ok'), new FakeRow('bash', 'ok'),
+  ];
+  api.syncAutoExpand(true);
+  api.syncNewestRows();
+  assert(doc.rows.filter((row) => row.open).length === 2, `expected 2 open rows, got ${String(doc.rows.filter((row) => row.open).length)}`);
+  assert(openVariants().every((variant) => variant === 'bash'), 'the newest rows were not the ones kept');
+
+  // 正在运行的行必须保持展开，不能被「最新两个」的规则收起来。
+  // 3 条已结束 + 1 条运行中 = 运行中的那条 + 最新的两条已结束，共 3 个。
+  doc.rows = [
+    new FakeRow('think', 'ok'), new FakeRow('think', 'ok'), new FakeRow('think', 'ok'),
+    new FakeRow('bash', 'running'),
+  ];
+  api.syncNewestRows();
+  const runningRow = doc.rows[3];
+  assert(runningRow.open === true, 'the running row was collapsed');
+  assert(doc.rows.filter((row) => row.open).length === 3,
+    `expected the running row plus the newest two, got ${String(doc.rows.filter((row) => row.open).length)}`);
+
+  // 翻历史时一行都不动。
+  doc.following = false;
+  doc.rows = [new FakeRow('think', 'ok'), new FakeRow('think', 'ok'), new FakeRow('think', 'ok')];
+  api.syncNewestRows();
+  assert(doc.rows.every((row) => row.clicks === 0), 'rows were toggled while scrolling history');
+
+  // 关掉开关后不再动手。
+  doc.following = true;
+  api.syncAutoExpand(false);
+  doc.rows = [new FakeRow('think', 'ok'), new FakeRow('think', 'ok'), new FakeRow('think', 'ok')];
+  api.syncNewestRows();
+  assert(doc.rows.every((row) => row.clicks === 0), 'rows were toggled while the switch was off');
 });
 
 check('collapse timing folds on completion and restores the previous value', () => {
@@ -423,7 +420,6 @@ const syntaxTargets = [
   'features/auto-expand.js',
   'lib/paths.js',
   'lib/state-file.js',
-  'lib/auto-expand.js',
   'lib/collapse-timing.js',
   'desktop/plugin.cjs',
   'desktop/tray-hook.js',

@@ -24,7 +24,6 @@
 
 import Schema from '@deepseek-ai/schemastery';
 import { FEATURES, resolveFeatureStates } from './features/index.js';
-import { applyAutoExpand, autoExpandStatus, revertAutoExpand } from './lib/auto-expand.js';
 import { foldOnCompletion, restoreCollapseTiming } from './lib/collapse-timing.js';
 import { disableFullDisplay, enableFullDisplay } from './lib/full-display.js';
 import { deployDesktopPlugin, removeLegacyTrayState, removeState, writeState } from './lib/state-file.js';
@@ -100,28 +99,29 @@ export function apply(ctx, config) {
    * verbose is the stronger promise, and its own off-switch restores whatever
    * `auto-expand` left behind.
    */
+  /**
+   * Host-side effects of the switches that own one.
+   *
+   * `auto-expand` keeps `ui-chat.collapseTiming` at `completion`; the row
+   * expansion itself lives in the page half, which only reads the switch.
+   * `full-display` sets the Chat work details to `verbose` and remembers the
+   * previous mode. Every step is idempotent, so the reconcile can run again on
+   * each volatile commit.
+   */
   const runFeatureEffects = (states) => {
     const settings = ctx.get('settings');
 
     if (states['auto-expand'] === true) {
-      const applied = applyAutoExpand();
-      if (!applied.ok) console.warn(`dsh-pro-tools: auto-expand not applied — ${applied.message}`);
-      else if (applied.changed.length > 0) console.info(`dsh-pro-tools: auto-expand applied to ${applied.changed.join(', ')}`);
       // next-input would keep the latest turn expanded, the opposite of "fold when the answer ends".
       if (settings !== undefined) {
         const folded = foldOnCompletion(settings);
         if (folded.message !== '') console.warn(`dsh-pro-tools: collapse timing not switched — ${folded.message}`);
         else if (folded.changed) console.info(`dsh-pro-tools: collapse timing ${String(folded.previous)} -> completion`);
       }
-    } else {
-      const reverted = revertAutoExpand();
-      if (!reverted.ok) console.warn(`dsh-pro-tools: auto-expand not reverted — ${reverted.message}`);
-      else if (reverted.changed.length > 0) console.info(`dsh-pro-tools: auto-expand reverted on ${reverted.changed.join(', ')}`);
-      if (settings !== undefined) {
-        const restored = restoreCollapseTiming(settings);
-        if (restored.message !== '') console.warn(`dsh-pro-tools: collapse timing not restored — ${restored.message}`);
-        else if (restored.changed) console.info(`dsh-pro-tools: collapse timing restored to ${String(restored.restored)}`);
-      }
+    } else if (settings !== undefined) {
+      const restored = restoreCollapseTiming(settings);
+      if (restored.message !== '') console.warn(`dsh-pro-tools: collapse timing not restored — ${restored.message}`);
+      else if (restored.changed) console.info(`dsh-pro-tools: collapse timing restored to ${String(restored.restored)}`);
     }
 
     if (settings === undefined) return;
@@ -157,29 +157,7 @@ export function apply(ctx, config) {
   // A volatile commit keeps this instance running, so it must reconcile itself.
   ctx.on('loader/volatile-update', () => { reconcile() });
 
-  // A DSH upgrade replaces the client bundles under the installation, which
-  // silently drops the auto-expand patches while this process keeps running.
-  // Re-check on a slow timer so the feature recovers without a manual toggle;
-  // every step is idempotent and a clean bundle costs two file reads.
-  const REPATCH_INTERVAL_MS = 60_000;
-  const repatchTimer = setInterval(() => {
-    try {
-      const { features } = read();
-      const states = resolveFeatureStates(features);
-      if (states['auto-expand'] !== true) return;
-      const status = autoExpandStatus();
-      if (status.state === 'patched') return;
-      console.info(`dsh-pro-tools: auto-expand lost its patches (${status.state}) — reapplying`);
-      reconcile();
-    } catch (error) {
-      console.warn('dsh-pro-tools: auto-expand re-check failed', error);
-    }
-  }, REPATCH_INTERVAL_MS);
-  // Never hold the process open just for this timer.
-  if (typeof repatchTimer.unref === 'function') repatchTimer.unref();
-
   ctx.effect(() => () => {
-    clearInterval(repatchTimer);
     try {
       removeState();
     } catch (error) {

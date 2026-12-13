@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const FEATURES = [
       {"id":"restart-tray","order":10,"defaultEnabled":true,"title":{"zh":"托盘「重启 DeepSeek Harness」","en":"Tray restart item"},"description":{"zh":"在桌面托盘右键菜单中加入「重启 DeepSeek Harness」，不必先退出再手动打开。","en":"Adds a Restart DeepSeek Harness row to the desktop tray menu, so a restart does not need a quit plus a manual launch."}},
       {"id":"open-state-folder","order":20,"defaultEnabled":false,"title":{"zh":"托盘「打开 Pro Tools 数据目录」","en":"Tray shortcut to the data folder"},"description":{"zh":"在托盘菜单里加入一个入口，用文件管理器打开存放 pro-tools 状态文件与桌面插件的目录。","en":"Adds a tray row that opens the folder holding the Pro Tools state file and desktop plugin in the file manager."}},
-      {"id":"auto-expand","order":30,"defaultEnabled":true,"title":{"zh":"对话过程自动展开 / 结束折叠","en":"Auto-expand work details while running"},"description":{"zh":"助手思考、执行命令、调用工具时自动展开过程内容；本轮回答结束后自动折叠，只留最终回答。运行中仍可手动点开或收起。","en":"Expands reasoning, command output and tool details while the turn runs, then folds them once the answer finishes. Manual toggling still works while running."}},
+      {"id":"auto-expand","order":30,"defaultEnabled":true,"title":{"zh":"只展开最新的两个过程行","en":"Keep the newest two process rows open"},"description":{"zh":"思考过程和命令运行里，只有最新的两个保持展开，更早的自动收起；正在运行的那一行始终展开，方便看实时输出。翻历史时不改动，不会造成布局跳动。","en":"Keeps only the newest two reasoning and command rows open and folds the rest. The row that is currently running always stays open so live output is visible. Scrolling history leaves every row alone."}},
       {"id":"full-display","order":40,"defaultEnabled":false,"title":{"zh":"完整显示思考过程与命令运行","en":"Full display for thinking and command runs"},"description":{"zh":"把工作步骤切到「完全展开」：思考、命令运行和工具调用不再折叠成摘要，思考行与命令行自动展开详情。关闭后恢复原来的展示档位。与「运行中展开 / 结束折叠」同开时，以完整显示为准。","en":"Switches work details to Verbose: thinking, command runs and tool calls stay visible instead of folding into a summary, and thinking and command rows open their details automatically. Turning it off restores the previous mode. When Auto-expand is also on, Full display wins."}},
     ];
     // @catalog:end
@@ -115,91 +115,99 @@ window.__ModuleLoader__.load({
       return rows.find(shaped);
     }
 
-    // ── 完整显示：思考行 / 命令行的自动展开 ──────────────────────────────
+    // ── 自动展开：只展开最新的两个过程行 ─────────────────────────────────
     //
-    // Host 半把 ui-chat.transcriptView 切到 verbose，那只保证「过程行不折叠」；
-    // 单条的思考行、命令行仍是收起的披露行，正文要点开才看得到。这里在页面侧
-    // 把它们点开。
+    // 目标：思考过程和命令运行各自最新的一行保持展开，更早的收起来。
+    // 不做「全部展开」——那会把整段对话刷成一片，翻起来比收起更累。
     //
-    // 只在聊天跟随底部（正在看最新回合）时动手：翻历史时自动点开会造成布局跳动。
-    // 点过的行记在 WeakSet 里，用户手动收起后不会被反复弹开；新出现的行才会再点。
+    // 靠 DOM 标记定位，不碰组件源码：
+    //   - 思考行 `[data-variant="think"]`，`data-state` 为 `running` / `ok`；
+    //   - 命令行 `[data-variant="bash"]`，同样带 `data-state`。
+    // 两者都在 `[data-chat-flow]` 容器里，披露行本身是
+    // `[data-disclosure-row][aria-expanded]`。
+    //
+    // 只在聊天跟随底部时动手：翻历史时自动开合会造成布局跳动。
 
-    /** 只自动展开命令类工具行；读写文件、搜索等保持原样，避免刷屏。 */
-    const EXPANDABLE_TOOL = /^(pwsh|bash|shell|terminal|run_code|exec|command)/i;
-    /** 单次扫描最多点开的行数，防止一次性重排过多。 */
-    const EXPAND_BUDGET = 24;
+    /** 最新两个的「两个」。 */
+    const KEEP_NEWEST = 2;
     /** 兜底轮询间隔：MutationObserver 漏掉的变化由它补。 */
-    const EXPAND_INTERVAL_MS = 1500;
+    const EXPAND_INTERVAL_MS = 1200;
 
-    /** 页面侧完整显示 watcher 的共享状态。 */
-    const fullDisplay = {
-      /** 当前是否处于 verbose（由 Host 的 describe 推出）。 */
+    /** 自动展开 watcher 的共享状态。 */
+    const autoExpand = {
+      /** 当前开关是否打开。 */
       active: false,
       /** 正在运行的 watcher 句柄，未运行时为 null。 */
       watcher: null,
-      /** 已点开过的披露行，避免与用户的手动收起打架。 */
-      opened: new WeakSet(),
     };
 
-    /** 停掉 watcher 并清空记录。 */
-    function stopFullDisplayWatcher() {
-      if (fullDisplay.watcher === null) return;
-      try {
-        fullDisplay.watcher.stop();
-      } catch {
-        // 停不掉也不影响功能，下一轮 start 会新建。
-      }
-      fullDisplay.watcher = null;
-      fullDisplay.opened = new WeakSet();
+    /**
+     * 读取一行当前的展开状态。
+     * @param {Element} root - 思考行或命令行的根元素。
+     * @returns {{ row: Element, open: boolean } | undefined}
+     */
+    function disclosureOf(root) {
+      const row = root.querySelector('[data-disclosure-row]');
+      if (row === null) return undefined;
+      return { row, open: row.getAttribute('aria-expanded') === 'true' };
     }
 
     /**
-     * 点开当前可见的思考行与命令行。
+     * 让最新两行展开、其余收起。
      *
-     * 选择器对应已安装 bundle 的真实标记：
-     *   - `[data-chat-flow]` 由 ui-chat 的 flow 锚点输出；
-     *   - `[data-variant="think"]` 是思考行；
-     *   - `[data-tool]` 是工具行，靠属性值筛出命令类；
-     *   - `[data-disclosure-row][aria-expanded="false"]` 是 shell 前端的披露行本身。
+     * 只处理「已结束」的行：正在运行的那一行必须保持展开，否则用户看不到实时输出。
+     * @returns {void}
      */
-    function expandVisibleRows() {
-      if (!fullDisplay.active || typeof document === 'undefined') return;
-      // 翻历史时不动：没有跟随底部标记就跳过这一轮。
+    function syncNewestRows() {
+      if (!autoExpand.active || typeof document === 'undefined') return;
       try {
         if (document.querySelector('[data-chat-following-tail]') === null) return;
       } catch {
         return;
       }
-      let roots;
+      let nodes;
       try {
-        roots = document.querySelectorAll(
-          '[data-chat-flow] [data-variant="think"], [data-chat-flow] [data-tool]',
+        nodes = document.querySelectorAll(
+          '[data-chat-flow] [data-variant="think"], [data-chat-flow] [data-variant="bash"]',
         );
       } catch {
         return;
       }
-      let budget = EXPAND_BUDGET;
-      for (const root of roots) {
-        if (budget <= 0) break;
-        if (root.hasAttribute('data-tool')) {
-          const toolName = root.getAttribute('data-tool') ?? '';
-          if (!EXPANDABLE_TOOL.test(toolName)) continue;
-        }
-        const row = root.querySelector('[data-disclosure-row][aria-expanded="false"]');
-        if (row === null || fullDisplay.opened.has(row)) continue;
-        fullDisplay.opened.add(row);
+      if (nodes.length === 0) return;
+      const all = [...nodes];
+      // 正在运行的行无条件保持展开。
+      const running = all.filter((node) => node.getAttribute('data-state') === 'running');
+      // 其余按出现顺序取最后 KEEP_NEWEST 个。
+      const settled = all.filter((node) => node.getAttribute('data-state') !== 'running');
+      const newest = settled.slice(-KEEP_NEWEST);
+      const keep = new Set([...running, ...newest]);
+      for (const node of all) {
+        const found = disclosureOf(node);
+        if (found === undefined) continue;
+        const want = keep.has(node);
+        if (want === found.open) continue;
         try {
-          row.click();
+          found.row.click();
         } catch {
-          // 点不动就跳过这一行，其余行继续。
+          // 点不动就跳过，下一轮再试。
         }
-        budget -= 1;
       }
     }
 
+    /** 停掉 watcher。 */
+    function stopAutoExpandWatcher() {
+      if (autoExpand.watcher === null) return;
+      try {
+        autoExpand.watcher.stop();
+      } catch {
+        // 停不掉也不影响功能，下一轮 start 会新建。
+      }
+      autoExpand.watcher = null;
+    }
+
     /** 启动 watcher：MutationObserver 负责及时，定时器负责兜底。 */
-    function startFullDisplayWatcher() {
-      if (fullDisplay.watcher !== null || typeof document === 'undefined') return;
+    function startAutoExpandWatcher() {
+      if (autoExpand.watcher !== null || typeof document === 'undefined') return;
       let queued = false;
       const schedule = () => {
         if (queued) return;
@@ -207,11 +215,11 @@ window.__ModuleLoader__.load({
         try {
           window.requestAnimationFrame(() => {
             queued = false;
-            expandVisibleRows();
+            syncNewestRows();
           });
         } catch {
           queued = false;
-          expandVisibleRows();
+          syncNewestRows();
         }
       };
       let observer = null;
@@ -222,7 +230,7 @@ window.__ModuleLoader__.load({
         observer = null;
       }
       const timer = window.setInterval(schedule, EXPAND_INTERVAL_MS);
-      fullDisplay.watcher = {
+      autoExpand.watcher = {
         stop() {
           try {
             if (observer !== null) observer.disconnect();
@@ -240,17 +248,15 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 按当前档位启停 watcher。
-     * @param {string} mode - 工作步骤档位。
+     * 按开关状态启停 watcher。
+     * @param {boolean} enabled - `auto-expand` 开关。
      */
-    function syncFullDisplay(mode) {
-      const active = mode === 'verbose';
-      if (active === fullDisplay.active && (active ? fullDisplay.watcher !== null : fullDisplay.watcher === null)) {
-        return;
-      }
-      fullDisplay.active = active;
-      if (active) startFullDisplayWatcher();
-      else stopFullDisplayWatcher();
+    function syncAutoExpand(enabled) {
+      const active = enabled === true;
+      if (active === autoExpand.active) return;
+      autoExpand.active = active;
+      if (active) startAutoExpandWatcher();
+      else stopAutoExpandWatcher();
     }
 
     /**
@@ -281,24 +287,18 @@ window.__ModuleLoader__.load({
       };
 
       /**
-       * 读 ui-chat 的工作步骤档位。
+       * 读 `auto-expand` 的生效值：开关没写过就用功能默认值。
        *
-       * 完整显示的自动点开只在 `verbose` 下有意义，而档位由 Host 半写入，
-       * 页面不直接改它——这里只读，用来启停 watcher。
-       * @param {unknown} answer - 同一次 describe 的返回值。
-       * @returns {string} 当前档位，读不到时为空串。
+       * 「最新两个」的行为由页面自己实现，Host 半只负责记录开关；所以这里读的是
+       * 本 bundle 的 Config，而不是 ui-chat 的展示档位。
+       * @param {Record<string, unknown>} features - Config 的 features 映射。
+       * @returns {boolean}
        */
-      const readTranscriptView = (answer) => {
-        const list = Array.isArray(answer)
-          ? answer
-          : answer !== null && typeof answer === 'object' && Array.isArray(answer.namespaces)
-            ? answer.namespaces
-            : [];
-        const chat = list.find((row) => row !== null && typeof row === 'object' && row.ns === 'ui-chat');
-        const value = chat?.value;
-        return value !== null && typeof value === 'object' && typeof value.transcriptView === 'string'
-          ? value.transcriptView
-          : '';
+      const readAutoExpand = (features) => {
+        const override = features?.['auto-expand'];
+        if (typeof override === 'boolean') return override;
+        const meta = FEATURES.find((feature) => feature.id === 'auto-expand');
+        return meta?.defaultEnabled === true;
       };
 
       /** Re-read the namespace; also refreshes the revision the next write must carry. */
@@ -314,20 +314,21 @@ window.__ModuleLoader__.load({
           publish({ status: 'unavailable', error: '' });
           return;
         }
-        // 档位与开关同源：一次 describe 既拿开关状态，也拿 ui-chat 的档位。
-        // 页面自己不开 watcher 就得等下一次轮询，所以这里顺手同步。
-        syncFullDisplay(readTranscriptView(response.value));
         const descriptor = pickDescriptor(response.value);
         if (descriptor === undefined) {
           publish({ status: 'unavailableEntry', error: '' });
           return;
         }
+        const values = readValues(descriptor);
+        // 开关与页面行为同源：一次 describe 既拿开关状态，也顺手启停 watcher，
+        // 否则要等用户重开本页才生效。
+        syncAutoExpand(readAutoExpand(values.features));
         publish({
           status: 'ready',
           ns: descriptor.ns,
           revision: descriptor.revision,
           error: '',
-          ...readValues(descriptor),
+          ...values,
         });
       }
 
@@ -603,7 +604,7 @@ window.__ModuleLoader__.load({
       controller.load();
       ctx.effect(() => () => controller.dispose?.(), 'pro-tools: controller');
 
-      // 完整显示的 watcher 与设置页是否打开无关：档位是 Host 写的，页面只是执行端。
+      // 自动展开的 watcher 与设置页是否打开无关：开关存在 Config 里，页面只是执行端。
       // 订阅 settings 变更，让开关一翻就能启停 watcher，不必等用户打开本页。
       ctx.effect(() => {
         let dispose = () => {};
@@ -619,9 +620,9 @@ window.__ModuleLoader__.load({
           } catch {
             // 已注销。
           }
-          stopFullDisplayWatcher();
+          stopAutoExpandWatcher();
         };
-      }, 'pro-tools: full display watcher');
+      }, 'pro-tools: auto-expand watcher');
 
       ctx.slots.inject('settings.section', () => ctx.slots.register({
         name: 'settings.section',
