@@ -227,8 +227,10 @@ check('auto-expand patches a synthetic bundle pair and reverts it', () => {
   mkdirSync(toolDir, { recursive: true });
   mkdirSync(chatDir, { recursive: true });
   const toolText = [
+    // ToolRow 必须原样保留：它是所有工具行的通用渲染器，改它会让每个工具都自动展开。
     'function ToolRow(){const{expanded,toggle:toggleExpand}=useDisclosure();}',
-    'function BashRow(){const{expanded,toggle:toggleExpand}=useDisclosure();}',
+    // BashRow 靠 stateStatus 前缀定位（与 ToolRow 共用同一行锚点）。
+    'function BashRow(){const status=stateStatus(state,t);const{expanded,toggle:toggleExpand}=useDisclosure();}',
     'function QuestionToolRow(){const{expanded,toggle}=useDisclosure();}',
   ].join('\n');
   const chatText = [
@@ -244,6 +246,14 @@ check('auto-expand patches a synthetic bundle pair and reverts it', () => {
     assert(applied.ok === true, `apply failed: ${applied.message}`);
     assert(applied.changed.length === 2, `expected 2 bundles patched, got ${String(applied.changed.length)}`);
     assert(autoExpandStatus({ packagesDir }).state === 'patched', 'status did not report patched');
+    // 只有 BashRow 被改；ToolRow 与 QuestionToolRow 必须逐字保留。
+    const patchedTool = readFileSync(join(toolDir, 'client.js'), 'utf8');
+    assert(patchedTool.includes('function ToolRow(){const{expanded,toggle:toggleExpand}=useDisclosure();}'),
+      'ToolRow was patched — every tool row would auto-expand');
+    assert(patchedTool.includes('function QuestionToolRow(){const{expanded,toggle}=useDisclosure();}'),
+      'QuestionToolRow was patched');
+    assert(patchedTool.includes('const status=stateStatus(state,t);const{expanded:__mE'),
+      'BashRow was not patched');
     const again = applyAutoExpand({ packagesDir, backupDir });
     assert(again.ok === true && again.changed.length === 0, 'apply is not idempotent');
     const reverted = revertAutoExpand({ packagesDir, backupDir });
