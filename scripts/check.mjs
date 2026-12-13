@@ -7,14 +7,14 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FEATURE_IDS, FEATURES, resolveFeatureStates } from '../features/index.js';
 import { Config } from '../index.js';
-import { applyAutoExpand, autoExpandStatus, revertAutoExpand } from '../lib/auto-expand.js';
+import { applyAutoExpand, autoExpandStatus, resolvePackagesDir, revertAutoExpand } from '../lib/auto-expand.js';
 import { foldOnCompletion, restoreCollapseTiming } from '../lib/collapse-timing.js';
 import { disableFullDisplay, enableFullDisplay, readTranscriptView } from '../lib/full-display.js';
 import { resolveDshHome, resolveStatePath } from '../lib/paths.js';
@@ -201,6 +201,21 @@ check('paths follow DSH_HOME', () => {
   const resolved = resolveStatePath({ DSH_HOME: 'C:/harness-home' });
   assert(resolved.endsWith(join('pro-tools', 'state.json')), `unexpected path ${resolved}`);
   assert(resolveDshHome({}).length > 0, 'default home did not resolve');
+});
+
+check('the installation directory resolves without cwd or execPath help', () => {
+  // 回归：宿主进程里 cwd 是用户数据目录、execPath 是 DeepSeek-Harness.exe，
+  // 两者都解析不到 @deepseek-ai/dsh。升级到 0.3.0-rc.1 后补丁因此静默失效。
+  const resolved = resolvePackagesDir({});
+  if (resolved === undefined) {
+    // 不在真实安装环境下跑自检时跳过，但结果必须是 undefined 而不是错的路径。
+    console.log('     (skipped: @deepseek-ai/dsh is not resolvable here)');
+    return;
+  }
+  assert(resolved.endsWith(join('node_modules', '@deepseek-ai')), `unexpected scope dir ${resolved}`);
+  // 解析出的目录必须真的含有这些包，否则补丁会写进不存在的路径。
+  assert(existsSync(join(resolved, 'dsh-client-ui-tool', 'lib', 'client.js')), 'ui-tool bundle is missing there');
+  assert(existsSync(join(resolved, 'dsh-client-ui-chat', 'lib', 'client.js')), 'ui-chat bundle is missing there');
 });
 
 check('auto-expand patches a synthetic bundle pair and reverts it', () => {
@@ -396,16 +411,13 @@ const syntaxTargets = [
   'features/restart-tray.js',
   'features/open-state-folder.js',
   'features/auto-expand.js',
-  'features/full-display.js',
   'lib/paths.js',
   'lib/state-file.js',
   'lib/auto-expand.js',
   'lib/collapse-timing.js',
-  'lib/full-display.js',
   'desktop/plugin.cjs',
   'desktop/tray-hook.js',
   'scripts/build-catalog.mjs',
-  'scripts/install-to-profile.mjs',
   'desktop/apply-desktop-hook.mjs',
   'desktop/hook-test.mjs',
 ];

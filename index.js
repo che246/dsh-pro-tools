@@ -24,7 +24,7 @@
 
 import Schema from '@deepseek-ai/schemastery';
 import { FEATURES, resolveFeatureStates } from './features/index.js';
-import { applyAutoExpand, revertAutoExpand } from './lib/auto-expand.js';
+import { applyAutoExpand, autoExpandStatus, revertAutoExpand } from './lib/auto-expand.js';
 import { foldOnCompletion, restoreCollapseTiming } from './lib/collapse-timing.js';
 import { disableFullDisplay, enableFullDisplay } from './lib/full-display.js';
 import { deployDesktopPlugin, removeLegacyTrayState, removeState, writeState } from './lib/state-file.js';
@@ -157,7 +157,29 @@ export function apply(ctx, config) {
   // A volatile commit keeps this instance running, so it must reconcile itself.
   ctx.on('loader/volatile-update', () => { reconcile() });
 
+  // A DSH upgrade replaces the client bundles under the installation, which
+  // silently drops the auto-expand patches while this process keeps running.
+  // Re-check on a slow timer so the feature recovers without a manual toggle;
+  // every step is idempotent and a clean bundle costs two file reads.
+  const REPATCH_INTERVAL_MS = 60_000;
+  const repatchTimer = setInterval(() => {
+    try {
+      const { features } = read();
+      const states = resolveFeatureStates(features);
+      if (states['auto-expand'] !== true) return;
+      const status = autoExpandStatus();
+      if (status.state === 'patched') return;
+      console.info(`dsh-pro-tools: auto-expand lost its patches (${status.state}) — reapplying`);
+      reconcile();
+    } catch (error) {
+      console.warn('dsh-pro-tools: auto-expand re-check failed', error);
+    }
+  }, REPATCH_INTERVAL_MS);
+  // Never hold the process open just for this timer.
+  if (typeof repatchTimer.unref === 'function') repatchTimer.unref();
+
   ctx.effect(() => () => {
+    clearInterval(repatchTimer);
     try {
       removeState();
     } catch (error) {
